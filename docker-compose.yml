@@ -1,0 +1,273 @@
+services:
+  apisix-etcd:
+    image: quay.io/coreos/etcd:v3.5.18
+    container_name: u-ai-apisix-etcd
+    restart: unless-stopped
+    command:
+      - /usr/local/bin/etcd
+      - --name=apisix-etcd
+      - --data-dir=/etcd-data
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --advertise-client-urls=http://apisix-etcd:2379
+      - --listen-peer-urls=http://0.0.0.0:2380
+      - --initial-advertise-peer-urls=http://apisix-etcd:2380
+      - --initial-cluster=apisix-etcd=http://apisix-etcd:2380
+      - --initial-cluster-state=new
+      - --initial-cluster-token=u-ai-etcd
+    volumes:
+      - apisix_etcd_data:/etcd-data
+    healthcheck:
+      test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 5s
+      timeout: 3s
+      retries: 60
+
+  apisix:
+    image: apache/apisix:3.13.0-debian
+    container_name: u-ai-apisix
+    restart: unless-stopped
+    entrypoint: /bin/sh
+    command:
+      - -c
+      - cp /tmp/apisix-config.yaml /usr/local/apisix/conf/config.yaml && /docker-entrypoint.sh docker-start
+    volumes:
+      - ./conf/apisix/config.yaml:/tmp/apisix-config.yaml:ro
+    ports:
+      - "7080:9080"
+      - "7180:9180"
+      - "7091:9091"
+    depends_on:
+      apisix-etcd:
+        condition: service_healthy
+
+  casdoor-db:
+    image: mysql:8.0
+    container_name: u-ai-casdoor-db
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: 123456
+      MYSQL_DATABASE: casdoor
+    command:
+      - --default-authentication-plugin=mysql_native_password
+    volumes:
+      - casdoor_db_data:/var/lib/mysql
+    ports:
+      - "23307:3306"
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-uroot", "-p123456"]
+      interval: 5s
+      timeout: 3s
+      retries: 60
+
+  casdoor:
+    image: casbin/casdoor:latest
+    container_name: u-ai-casdoor
+    restart: unless-stopped
+    depends_on:
+      casdoor-db:
+        condition: service_healthy
+    entrypoint: /bin/sh -c './server --createDatabase=true'
+    environment:
+      RUNNING_IN_DOCKER: "true"
+    volumes:
+      - ./conf/casdoor:/conf
+    ports:
+      - "28000:8000"
+
+  dummy-model:
+    build:
+      context: ./services/dummy-model
+    container_name: u-ai-dummy-model
+    restart: unless-stopped
+    environment:
+      PORT: 8000
+      DUMMY_MODEL_ID: ${DUMMY_MODEL_ID:-local-dummy}
+      DUMMY_EMBEDDING_MODEL_ID: ${DUMMY_EMBEDDING_MODEL_ID:-local-dummy-embedding}
+    ports:
+      - "25001:8000"
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "http://dummy-model:8000/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 60
+
+  ragflow-mysql:
+    image: mysql:8.0.39
+    container_name: u-ai-ragflow-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${RAGFLOW_MYSQL_PASSWORD:-infini_rag_flow}
+    command:
+      - --max_connections=1000
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --default-authentication-plugin=mysql_native_password
+      - --tls_version=TLSv1.2,TLSv1.3
+      - --init-file=/data/application/init.sql
+      - --binlog_expire_logs_seconds=604800
+    volumes:
+      - ragflow_mysql_data:/var/lib/mysql
+      - ./conf/ragflow/init.sql:/data/application/init.sql:ro
+    ports:
+      - "23308:3306"
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-uroot", "-p${RAGFLOW_MYSQL_PASSWORD:-infini_rag_flow}"]
+      interval: 10s
+      timeout: 5s
+      retries: 120
+
+  ragflow-es01:
+    image: elasticsearch:${RAGFLOW_STACK_VERSION:-8.11.3}
+    container_name: u-ai-ragflow-es01
+    restart: unless-stopped
+    environment:
+      node.name: ragflow-es01
+      ELASTIC_PASSWORD: ${RAGFLOW_ELASTIC_PASSWORD:-infini_rag_flow}
+      bootstrap.memory_lock: "false"
+      discovery.type: single-node
+      xpack.security.enabled: "true"
+      xpack.security.http.ssl.enabled: "false"
+      xpack.security.transport.ssl.enabled: "false"
+      cluster.routing.allocation.disk.watermark.low: 5gb
+      cluster.routing.allocation.disk.watermark.high: 3gb
+      cluster.routing.allocation.disk.watermark.flood_stage: 2gb
+      ES_JAVA_OPTS: -Xms512m -Xmx512m
+    volumes:
+      - ragflow_es_data:/usr/share/elasticsearch/data
+    ports:
+      - "29200:9200"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -u elastic:$${ELASTIC_PASSWORD} http://localhost:9200 >/dev/null"]
+      interval: 10s
+      timeout: 10s
+      retries: 120
+
+  ragflow-minio:
+    image: minio/minio:latest
+    container_name: u-ai-ragflow-minio
+    restart: unless-stopped
+    command: server --console-address ":9001" /data
+    environment:
+      MINIO_ROOT_USER: ${RAGFLOW_MINIO_USER:-rag_flow}
+      MINIO_ROOT_PASSWORD: ${RAGFLOW_MINIO_PASSWORD:-infini_rag_flow}
+    volumes:
+      - ragflow_minio_data:/data
+    ports:
+      - "29000:9000"
+      - "29001:9001"
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 3s
+      retries: 60
+
+  ragflow-redis:
+    image: valkey/valkey:8
+    container_name: u-ai-ragflow-redis
+    restart: unless-stopped
+    command: ["redis-server", "--requirepass", "${RAGFLOW_REDIS_PASSWORD:-infini_rag_flow}", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    volumes:
+      - ragflow_redis_data:/data
+    ports:
+      - "26379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${RAGFLOW_REDIS_PASSWORD:-infini_rag_flow}", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 60
+
+  ragflow:
+    image: ${RAGFLOW_IMAGE:-infiniflow/ragflow:latest-slim}
+    container_name: u-ai-ragflow
+    restart: unless-stopped
+    command:
+      - --enable-adminserver
+    environment:
+      RAGFLOW_HOST: 0.0.0.0
+      MYSQL_DBNAME: rag_flow
+      MYSQL_USER: root
+      MYSQL_PASSWORD: ${RAGFLOW_MYSQL_PASSWORD:-infini_rag_flow}
+      MYSQL_HOST: ragflow-mysql
+      MYSQL_PORT: 3306
+      MINIO_USER: ${RAGFLOW_MINIO_USER:-rag_flow}
+      MINIO_PASSWORD: ${RAGFLOW_MINIO_PASSWORD:-infini_rag_flow}
+      MINIO_HOST: ragflow-minio
+      MINIO_BUCKET: ${RAGFLOW_MINIO_BUCKET:-ragflow}
+      ES_HOST: ragflow-es01
+      ES_USER: elastic
+      ELASTIC_PASSWORD: ${RAGFLOW_ELASTIC_PASSWORD:-infini_rag_flow}
+      REDIS_HOST: ragflow-redis
+      REDIS_PASSWORD: ${RAGFLOW_REDIS_PASSWORD:-infini_rag_flow}
+      DOC_ENGINE: elasticsearch
+      TIMEZONE: ${TIMEZONE:-Asia/Dubai}
+      DUMMY_MODEL_ID: ${DUMMY_MODEL_ID:-local-dummy}
+      DUMMY_EMBEDDING_MODEL_ID: ${DUMMY_EMBEDDING_MODEL_ID:-local-dummy-embedding}
+      DUMMY_MODEL_API_KEY: ${DUMMY_MODEL_API_KEY:-local-dummy-key}
+    volumes:
+      - ragflow_logs:/ragflow/logs
+      - ./conf/ragflow/service_conf.yaml.template:/ragflow/conf/service_conf.yaml.template:ro
+      - ./conf/ragflow/nginx-site.conf:/etc/nginx/sites-available/default:ro
+    ports:
+      - "29380:80"
+      - "29381:9380"
+      - "29382:9381"
+    depends_on:
+      ragflow-mysql:
+        condition: service_healthy
+      ragflow-es01:
+        condition: service_healthy
+      ragflow-minio:
+        condition: service_healthy
+      ragflow-redis:
+        condition: service_healthy
+      dummy-model:
+        condition: service_healthy
+
+  u-ai-token-api:
+    build:
+      context: ./services/u-ai-token-api
+    container_name: u-ai-token-api
+    restart: unless-stopped
+    environment:
+      PORT: 3000
+      U_AI_ADMIN_KEY: ${U_AI_ADMIN_KEY:-dev-admin-key}
+      U_AI_AUTO_PROVISION_DEFAULT_TOKEN: ${U_AI_AUTO_PROVISION_DEFAULT_TOKEN:-true}
+      U_AI_MODEL: ${U_AI_MODEL:-u-ai-ragflow}
+      U_AI_GATEWAY_API_BASE_URL: ${U_AI_GATEWAY_API_BASE_URL:-http://localhost:7080/api/v1}
+      U_AI_RAGFLOW_GATEWAY_API_BASE_URL: ${U_AI_RAGFLOW_GATEWAY_API_BASE_URL:-http://localhost:7080/ragflow/api/v1}
+      APISIX_ADMIN_BASE_URL: http://apisix:9180/apisix/admin
+      APISIX_ADMIN_KEY: ${APISIX_ADMIN_KEY:-dev-apisix-admin-key}
+      RAGFLOW_INTERNAL_API_BASE_URL: http://ragflow:9380
+      RAGFLOW_PUBLIC_BASE_URL: ${RAGFLOW_PUBLIC_BASE_URL:-http://localhost:29380}
+      RAGFLOW_API_KEY: ${RAGFLOW_API_KEY:-replace-with-ragflow-api-key}
+      RAGFLOW_CHAT_ID: ${RAGFLOW_CHAT_ID:-replace-with-ragflow-chat-id}
+      RAGFLOW_DATASET_ID: ${RAGFLOW_DATASET_ID:-}
+      DUMMY_MODEL_INTERNAL_API_BASE_URL: http://dummy-model:8000
+      DUMMY_MODEL_API_KEY: ${DUMMY_MODEL_API_KEY:-local-dummy-key}
+      CASDOOR_BASE_URL: http://casdoor:8000
+      CASDOOR_PUBLIC_BASE_URL: ${CASDOOR_PUBLIC_BASE_URL:-http://localhost:28000}
+      CASDOOR_ORGANIZATION: ${CASDOOR_ORGANIZATION:-ifm}
+      CASDOOR_APPLICATION: ${CASDOOR_APPLICATION:-u-ai}
+      CASDOOR_CLIENT_ID: ${CASDOOR_CLIENT_ID:-u-ai-client}
+      CASDOOR_CLIENT_SECRET: ${CASDOOR_CLIENT_SECRET:-u-ai-secret}
+      CASDOOR_REDIRECT_URI: ${CASDOOR_REDIRECT_URI:-http://u-ai.local/callback}
+    volumes:
+      - ./services/u-ai-token-api/data:/data
+    ports:
+      - "23000:3000"
+    depends_on:
+      apisix:
+        condition: service_started
+      casdoor:
+        condition: service_started
+      ragflow:
+        condition: service_started
+
+volumes:
+  apisix_etcd_data:
+  casdoor_db_data:
+  ragflow_mysql_data:
+  ragflow_es_data:
+  ragflow_minio_data:
+  ragflow_redis_data:
+  ragflow_logs:

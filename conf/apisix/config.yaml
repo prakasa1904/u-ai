@@ -1,0 +1,38 @@
+deployment:
+  role: traditional
+  role_traditional:
+    config_provider: etcd
+  etcd:
+    host:
+      - http://apisix-etcd:2379
+    prefix: /apisix
+    timeout: 30
+  admin:
+    allow_admin:
+      - 0.0.0.0/0
+    admin_key:
+      - name: admin
+        key: dev-apisix-admin-key
+        role: admin
+
+apisix:
+  node_listen: 9080
+  enable_admin: true
+  admin_listen:
+    ip: 0.0.0.0
+    port: 9180
+
+plugins:
+  - cors
+  - forward-auth
+  - key-auth
+  - limit-count
+  - proxy-rewrite
+  - http-logger
+  - prometheus
+
+plugin_attr:
+  prometheus:
+    export_addr:
+      ip: 0.0.0.0
+      port: 9091
