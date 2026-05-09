@@ -8,7 +8,8 @@ Stack:
 - Casdoor as the identity and profile service.
 - RAGFlow as the RAG platform and chat assistant runtime.
 - A local OpenAI-compatible dummy model for development.
-- A small U-AI token API whose responsibility is token management, UI sessions, and token observability only.
+- OpenMeter as the gateway usage metering store.
+- A small U-AI token API whose responsibility is token management, UI sessions, chat history, and OpenMeter/APISIX integration only.
 - A React UI in `u-ai/` with the same product surface as the previous examples: login/register, backend-backed chat history, dashboard, token list/detail, token request logs, profile update, and RAGFlow file upload entry points.
 
 ## Architecture
@@ -20,14 +21,20 @@ Browser login/profile
 Token lifecycle
   UI/scripts -> U-AI token API -> APISIX Admin API -> APISIX consumers
 
+Custom UI chat
+  UI -> U-AI token API -> APISIX -> RAGFlow or dummy model
+
 Public AI call
   Client -> APISIX key-auth + forward-auth -> RAGFlow /api/v1/openai/{chat_id}/chat/completions -> dummy model
+
+Usage metering
+  APISIX http-logger -> U-AI token API /gateway/events -> OpenMeter
 
 RAGFlow HTTP APIs
   Client -> APISIX /ragflow/api/v1/* -> RAGFlow /api/v1/*
 ```
 
-The custom U-AI service does not proxy chat completions. It creates, updates, activates, deactivates, and deletes APISIX key-auth consumers. APISIX validates `Authorization: Bearer uai_...` and calls the U-AI quota authorizer before forwarding to RAGFlow or the local dummy model.
+The custom U-AI service creates, updates, activates, deactivates, and deletes APISIX key-auth consumers. Both public API clients and the custom UI chat path go through APISIX, so APISIX validates `Authorization: Bearer uai_...`, calls the U-AI quota authorizer, and emits request events that U-AI writes to OpenMeter.
 
 ## Quick Start
 
@@ -42,7 +49,7 @@ cd /Users/nedya.prakasa/Projects/u-ai
 ./scripts/bootstrap.sh
 ```
 
-The bootstrap script creates `.env` when missing, starts Docker services, seeds Casdoor, syncs APISIX routes/consumers, verifies the quota-enforced chat route, installs UI dependencies, and starts the React UI.
+The bootstrap script creates `.env` when missing, starts Docker services including OpenMeter, seeds Casdoor, syncs APISIX routes/consumers, verifies the quota-enforced chat route, installs UI dependencies, and starts the React UI.
 
 Open [http://localhost:5173](http://localhost:5173) and sign in with:
 
@@ -85,6 +92,8 @@ Then rerun bootstrap to restart/sync the affected services:
 ## Token For Chat
 
 After login, the UI automatically creates one active `Default UI Token` for the user if the user has no tokens yet. That default token is synced to APISIX, so the chat page can be used without manually creating a token first.
+
+If multiple active tokens exist, the chat page prefers an active token without request/token limits. Limited tokens are still selectable when you want to test quota behavior.
 
 You can still create additional tokens for CLI/API clients:
 
@@ -130,15 +139,25 @@ RAGFlow dashboard: http://localhost:29380
 RAGFlow API:       http://localhost:29381
 RAGFlow MinIO API: http://localhost:29000
 RAGFlow MinIO UI:  http://localhost:29001
+OpenMeter API:     http://localhost:48890
 Dummy model:       http://localhost:25001
 ```
 
 ## Local State
 
-U-AI token metadata and gateway-derived request events are stored in:
+U-AI token metadata, UI sessions, chat history, and a short normalized APISIX request-event cache are stored in:
 
 ```text
 services/u-ai-token-api/data/tokens.json
+```
+
+Aggregate token usage, request counts, success/failure series, and quota counters are stored in OpenMeter:
+
+```text
+openmeter_kafka_data
+openmeter_clickhouse_data
+openmeter_redis_data
+openmeter_postgres_data
 ```
 
 Bootstrap UI logs/PID are stored in:
@@ -147,7 +166,7 @@ Bootstrap UI logs/PID are stored in:
 .u-ai-state/
 ```
 
-Production note: keep token metadata in a proper database, and send APISIX logs to ClickHouse/OpenSearch/OTel if you need durable audit logs. The local JSON file exists only to make the development stack self-contained.
+Production note: keep token metadata and UI chats/messages in a proper database. Keep OpenMeter for aggregate usage/quota, and send APISIX raw request logs to ClickHouse/OpenSearch/OTel if you need durable audit search. The local JSON file exists only to make the development stack self-contained.
 
 ## Stop
 

@@ -14,9 +14,23 @@ APISIX owns:
 - Forwarding `/api/v1/chat/completions` to the local dummy model while RAGFlow API key/chat ID are placeholders.
 - Forwarding `/ragflow/api/v1/*` to RAGFlow HTTP APIs.
 - Enforcing request-count limits with `limit-count` when configured.
-- Emitting request events to the U-AI token API for token monitoring.
+- Emitting request events to the U-AI token API so they can be normalized and written to OpenMeter.
 
 APISIX does not own user profile data, RAGFlow assistant configuration, or U-AI UI chat history.
+
+## OpenMeter
+
+OpenMeter is the aggregate usage and quota counter.
+
+OpenMeter owns:
+
+- Token usage counters.
+- Prompt/completion/total token timeseries.
+- Request success/failure counters.
+- Failed request series grouped by HTTP status and failure type.
+- The aggregate usage source used by token management pages.
+
+OpenMeter does not own U-AI token metadata, raw token secrets, UI chat history, or raw long-term audit logs.
 
 ## Casdoor
 
@@ -70,11 +84,13 @@ It owns:
 - Creating APISIX consumers for tokens.
 - Auto-provisioning the first default UI token for a newly bootstrapped/logged-in user.
 - Updating APISIX token limits.
-- Authorizing gateway requests against observed token quota and tokens-per-day quota.
+- Authorizing gateway requests against OpenMeter observed token quota and tokens-per-day quota.
 - Deleting/deactivating APISIX consumers.
 - Storing UI chat history and messages for the custom frontend.
-- Sending UI chat prompts to RAGFlow or the dummy model.
-- Returning token state and token monitoring data to the UI.
+- Sending UI chat prompts through APISIX so UI chat is validated and metered like public API traffic.
+- Normalizing APISIX request events and writing aggregate usage events to OpenMeter.
+- Merging asynchronous APISIX event writes without overwriting newer session, chat, message, or token state.
+- Returning token state, OpenMeter-backed token statistics, and APISIX-derived request logs to the UI.
 
 It does not own:
 
@@ -108,4 +124,5 @@ Production should move:
 - Token metadata to Postgres/MySQL.
 - UI chats and messages to Postgres/MySQL.
 - Request/audit logs to ClickHouse, OpenSearch, or an OpenTelemetry pipeline.
+- Aggregate usage and quota counters to OpenMeter.
 - Secrets to a secrets manager.

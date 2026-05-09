@@ -2,7 +2,6 @@ import {useEffect, useMemo, useRef, useState} from "react";
 import {
   apiReferenceDefaults,
   chooseStore,
-  checkTokenLimit,
   createChat,
   deleteChat,
   getAccount,
@@ -27,9 +26,7 @@ import {
   updateUserProfile,
 } from "./api";
 import {
-  createUsageRecord,
   emptyTokenState,
-  estimateTokenCount,
   getTokenLimitStatus,
   isTokenActive,
   maskToken,
@@ -49,6 +46,23 @@ function initialsFor(account) {
     .slice(0, 2)
     .map((part) => part[0]?.toUpperCase())
     .join("") || "U";
+}
+
+function chatTokenPriority(token) {
+  const limits = token?.limits || {};
+  const hasUsageLimit = [
+    "totalTokens",
+    "tokensPerDay",
+    "requestsPerDay",
+    "requestsPerHour",
+    "requestsPerMinute",
+  ].some((key) => Number(limits[key] || 0) > 0);
+
+  return [
+    hasUsageLimit ? 1 : 0,
+    token?.isDefault ? 0 : 1,
+    token?.createdAt || "",
+  ].join("|");
 }
 
 function roleOf(message, account) {
@@ -665,10 +679,19 @@ function normalizeTokenRequestLogsPayload(payload, days, selectedTokenId = "all"
 
 function requestLogDetail(entry) {
   if (entry.status === "success") {
-    return entry.chatTitle || entry.chatName || entry.historyKey || entry.source || "Completed";
+    return entry.upstreamResponseId || entry.chatTitle || entry.chatName || entry.historyKey || entry.source || "Completed";
   }
 
   return entry.errorMessage || entry.errorType || entry.failureStage || "Failed";
+}
+
+function requestLogCorrelation(entry) {
+  const values = [
+    entry.gatewayRequestId ? `Gateway ${entry.gatewayRequestId}` : "",
+    entry.upstreamResponseId ? `AI ${entry.upstreamResponseId}` : "",
+  ].filter(Boolean);
+
+  return values.join(" · ");
 }
 
 function requestLogSource(entry) {
@@ -1436,6 +1459,8 @@ function TokenRequestLog({events, token, onCopy, periodLabelText}) {
       endpoint: entry.endpoint || "",
       method: entry.method || "",
       httpStatus: entry.httpStatus || "",
+      gatewayRequestId: entry.gatewayRequestId || "",
+      upstreamResponseId: entry.upstreamResponseId || "",
       errorType: entry.errorType || "",
       errorMessage: entry.errorMessage || "",
       failureStage: entry.failureStage || "",
@@ -1518,7 +1543,10 @@ function TokenRequestLog({events, token, onCopy, periodLabelText}) {
                     <small>{Number(entry.promptTokens || 0).toLocaleString(appLocale)} in · {Number(entry.responseTokens || 0).toLocaleString(appLocale)} out</small>
                   </span>
                   <span>{requestLogLatency(entry)}</span>
-                  <span>{requestLogDetail(entry)}</span>
+                  <span>
+                    <strong>{requestLogDetail(entry)}</strong>
+                    <small>{requestLogCorrelation(entry) || requestLogHttpStatus(entry)}</small>
+                  </span>
                 </div>
               ))}
             </div>
@@ -2445,7 +2473,7 @@ function TokensPage({account, tokenData, onCreateToken, onToggleToken, onDeleteT
                     <strong>{token?.name || "Deleted token"}</strong>
                     <span>{entry.status === "success" ? "Success" : "Failed"}</span>
                     <span>{entry.status === "success" ? `${entry.totalTokens || 0} tokens` : (entry.errorMessage || entry.errorType || "Failed")}</span>
-                    <span>{entry.chatTitle || entry.chatName || entry.failureStage || entry.source}</span>
+                    <span>{entry.upstreamResponseId || entry.chatTitle || entry.chatName || entry.failureStage || entry.source}</span>
                     <span>{formatChatTimeWithSeconds(entry.createdAt)}</span>
                   </div>
                 );
@@ -2957,7 +2985,7 @@ function MessageList({messages, account, streamingText, reasonText}) {
   );
 }
 
-function ChatPage({account, onCheckTokenLimit, onLogout, onNavigate, tokenData, onRecordTokenRequest, onRecordTokenUsage}) {
+function ChatPage({account, onLogout, onNavigate, tokenData}) {
   const [stores, setStores] = useState([]);
   const [chats, setChats] = useState([]);
   const [storeName, setStoreName] = useState("");
@@ -2980,7 +3008,10 @@ function ChatPage({account, onCheckTokenLimit, onLogout, onNavigate, tokenData, 
   const streamStateRef = useRef(null);
 
   const selectedStore = stores.find((store) => store.name === storeName) || chooseStore(stores);
-  const activeTokens = tokenData.tokens.filter(isTokenActive);
+  const activeTokens = useMemo(
+    () => tokenData.tokens.filter(isTokenActive).sort((left, right) => chatTokenPriority(left).localeCompare(chatTokenPriority(right))),
+    [tokenData.tokens],
+  );
   const selectedToken = activeTokens.find((token) => token.id === selectedTokenId);
 
   async function loadChats() {
@@ -3226,16 +3257,6 @@ function ChatPage({account, onCheckTokenLimit, onLogout, onNavigate, tokenData, 
     } catch (error) {
       setError(`Stream stopped, but failed to save the partial answer: ${error.message}`);
     }
-
-    if (streamState.usageToken) {
-      onRecordTokenUsage(createUsageRecord({
-        tokenId: streamState.usageToken.id,
-        chat: streamState.chat,
-        messages: usageMessages,
-        answerName: interruptedAnswer.name,
-        promptText: streamState.promptText,
-      }));
-    }
   }
 
   async function removeChat(nextChat) {
@@ -3311,10 +3332,8 @@ function ChatPage({account, onCheckTokenLimit, onLogout, onNavigate, tokenData, 
     setIsSending(true);
     setStreamingText("");
     setReasonText("");
-    const requestStartedAt = Date.now();
 
     try {
-      const usageToken = selectedToken;
       const activeChat = chat || await createChat({account, store: selectedStore});
       setChat(activeChat);
       const uploadedAttachments = await uploadPendingAttachments(attachmentsToUpload, activeChat);
@@ -3342,7 +3361,7 @@ function ChatPage({account, onCheckTokenLimit, onLogout, onNavigate, tokenData, 
         store: selectedStore,
         text: modelText,
         attachments: uploadedAttachments,
-        token: usageToken,
+        token: selectedToken,
       });
       setChat(updatedChat);
       setPendingAttachments((current) => current.filter((item) => !attachmentsToUpload.some((attachment) => attachment.id === item.id)));
@@ -3356,14 +3375,6 @@ function ChatPage({account, onCheckTokenLimit, onLogout, onNavigate, tokenData, 
 
       const answer = [...nextMessages].reverse().find((message) => message.author === "AI" && message.replyTo !== "");
       if (!answer) {
-        if (usageToken) {
-          onRecordTokenUsage(createUsageRecord({
-            tokenId: usageToken.id,
-            chat: updatedChat,
-            messages: nextMessages,
-            promptText: modelText,
-          }));
-        }
         setIsSending(false);
         return;
       }
@@ -3375,7 +3386,6 @@ function ChatPage({account, onCheckTokenLimit, onLogout, onNavigate, tokenData, 
         chat: updatedChat,
         promptText: modelText,
         reasonText: "",
-        usageToken,
       };
       setStreamingText(answerText);
       closeStreamRef.current = openAnswerStream({
@@ -3412,15 +3422,6 @@ function ChatPage({account, onCheckTokenLimit, onLogout, onNavigate, tokenData, 
           try {
             const finalMessages = await getMessages(updatedChat);
             setMessages(finalMessages);
-            if (usageToken) {
-              onRecordTokenUsage(createUsageRecord({
-                tokenId: usageToken.id,
-                chat: updatedChat,
-                messages: finalMessages,
-                answerName: answer.name,
-                promptText: modelText,
-              }));
-            }
             await loadChats();
           } catch (error) {
             setError(error.message);
@@ -3429,26 +3430,6 @@ function ChatPage({account, onCheckTokenLimit, onLogout, onNavigate, tokenData, 
         onError: (error) => {
           if (streamStateRef.current?.answer.name !== answer.name) {
             return;
-          }
-
-          if (usageToken) {
-            onRecordTokenRequest({
-              tokenId: usageToken.id,
-              createdAt: new Date().toISOString(),
-              status: "failed",
-              source: "chat",
-              httpStatus: 500,
-              errorType: "stream_error",
-              errorMessage: error.message,
-              failureStage: "stream",
-              promptTokens: estimateTokenCount(modelText),
-              responseTokens: 0,
-              totalTokens: estimateTokenCount(modelText),
-              latencyMs: Date.now() - requestStartedAt,
-              chatName: updatedChat.name,
-              chatTitle: updatedChat.displayName || updatedChat.name,
-              modelProvider: updatedChat.modelProvider || selectedStore?.modelProvider || "",
-            });
           }
 
           streamStateRef.current = null;
@@ -3461,25 +3442,6 @@ function ChatPage({account, onCheckTokenLimit, onLogout, onNavigate, tokenData, 
       });
     } catch (error) {
       streamStateRef.current = null;
-      if (selectedToken) {
-        onRecordTokenRequest({
-          tokenId: selectedToken.id,
-          createdAt: new Date().toISOString(),
-          status: "failed",
-          source: "chat",
-          httpStatus: 500,
-          errorType: "client_error",
-          errorMessage: error.message,
-          failureStage: "client",
-          promptTokens: estimateTokenCount(text),
-          responseTokens: 0,
-          totalTokens: estimateTokenCount(text),
-          latencyMs: Date.now() - requestStartedAt,
-          chatName: chat?.name || "",
-          chatTitle: chat?.displayName || chat?.name || "",
-          modelProvider: selectedStore?.modelProvider || "",
-        });
-      }
       setError(error.message);
       setIsSending(false);
       setStreamingText("");
@@ -3499,16 +3461,6 @@ function ChatPage({account, onCheckTokenLimit, onLogout, onNavigate, tokenData, 
     if (isSending && attachmentsToUpload.length) {
       setError("Finish or stop the current stream before sending attachments.");
       return;
-    }
-
-    if (selectedToken) {
-      try {
-        await onCheckTokenLimit(selectedToken.id, text);
-      } catch (error) {
-        const prefix = error.message.toLowerCase().includes("limit") ? "Token limit exceeded: " : "";
-        setError(`${prefix}${error.message}`);
-        return;
-      }
     }
 
     setInput("");
@@ -3716,29 +3668,6 @@ export default function App() {
     return applyTokenState(await getServerTokenState());
   }
 
-  function recordManagedTokenUsage(entry) {
-    mutateTokenState("record-usage", {entry})
-      .then(applyTokenMutation)
-      .catch(() => null);
-  }
-
-  function recordManagedTokenRequest(event) {
-    mutateTokenState("record-request", {event})
-      .then(applyTokenMutation)
-      .catch(() => null);
-  }
-
-  async function checkManagedTokenLimit(tokenId, promptText) {
-    const result = await checkTokenLimit({
-      tokenId,
-      promptText,
-      pendingTokens: estimateTokenCount(promptText),
-    });
-
-    applyTokenMutation(result);
-    return result;
-  }
-
   useEffect(() => {
     getAccount()
       .then(setAccount)
@@ -3829,11 +3758,8 @@ export default function App() {
   return (
     <ChatPage
       account={account}
-      onCheckTokenLimit={checkManagedTokenLimit}
       onLogout={() => setAccount(null)}
       onNavigate={navigate}
-      onRecordTokenRequest={recordManagedTokenRequest}
-      onRecordTokenUsage={recordManagedTokenUsage}
       tokenData={tokenData}
     />
   );

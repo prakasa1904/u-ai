@@ -210,6 +210,16 @@ start_stack() {
     ragflow-redis \
     ragflow
 
+  log "Starting OpenMeter"
+  docker compose up -d \
+    openmeter-kafka \
+    openmeter-clickhouse \
+    openmeter-redis \
+    openmeter-postgres \
+    openmeter \
+    openmeter-sink-worker \
+    openmeter-balance-worker
+
   log "Starting U-AI token API"
   docker compose up -d u-ai-token-api
 }
@@ -250,6 +260,7 @@ wait_for_services() {
   wait_for_http "Casdoor HTTP" "http://localhost:28000" 240
   wait_for_http "Dummy model" "http://localhost:25001/health" 180
   wait_for_http "RAGFlow web" "http://localhost:29380" 600
+  wait_for_http "OpenMeter API" "http://localhost:48890/api/v1/debug/metrics" 240
   wait_for_http "U-AI token API" "http://localhost:23000/health" 180
 }
 
@@ -332,6 +343,7 @@ RAGFlow:           http://localhost:29380
 RAGFlow API:       http://localhost:29381
 RAGFlow MinIO:     http://localhost:29000
 RAGFlow MinIO UI:  http://localhost:29001
+OpenMeter:         http://localhost:48890
 Dummy model:       http://localhost:25001
 
 Default UI login:

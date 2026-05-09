@@ -7,7 +7,7 @@ cd /Users/nedya.prakasa/Projects/u-ai
 ./scripts/bootstrap.sh
 ```
 
-`bootstrap.sh` creates `.env` when missing, starts/recreates APISIX with the current plugin config, seeds Casdoor, syncs and verifies the APISIX quota route, and starts the React UI at [http://localhost:5173](http://localhost:5173).
+`bootstrap.sh` creates `.env` when missing, starts/recreates APISIX with the current plugin config, starts OpenMeter, seeds Casdoor, syncs and verifies the APISIX quota route, and starts the React UI at [http://localhost:5173](http://localhost:5173).
 
 Skip `/etc/hosts` changes:
 
@@ -85,6 +85,7 @@ curl http://localhost:23000/health
 curl http://localhost:25001/health
 curl http://localhost:29380
 curl http://localhost:29381
+curl http://localhost:48890/api/v1/debug/metrics
 ```
 
 If [http://localhost:29380](http://localhost:29380) still shows the old nginx welcome page after an update, hard-refresh the tab. The RAGFlow dashboard shell is served by nginx and may require a fresh page load after configuration changes.

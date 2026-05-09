@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
+import {createOpenMeterClient} from "./openmeter.js";
 
 const port = Number(process.env.PORT || 3000);
 const stateFile = process.env.U_AI_STATE_FILE || "/data/tokens.json";
@@ -12,10 +13,26 @@ const autoProvisionDefaultToken = String(process.env.U_AI_AUTO_PROVISION_DEFAULT
 
 const gateway = {
   publicApiBaseUrl: trimTrailingSlash(process.env.U_AI_GATEWAY_API_BASE_URL || "http://localhost:7080/api/v1"),
+  internalApiBaseUrl: trimTrailingSlash(process.env.U_AI_GATEWAY_INTERNAL_API_BASE_URL || "http://apisix:9080/api/v1"),
   publicRagflowApiBaseUrl: trimTrailingSlash(process.env.U_AI_RAGFLOW_GATEWAY_API_BASE_URL || "http://localhost:7080/ragflow/api/v1"),
   apisixAdminBaseUrl: trimTrailingSlash(process.env.APISIX_ADMIN_BASE_URL || "http://apisix:9180/apisix/admin"),
   apisixAdminKey: process.env.APISIX_ADMIN_KEY || "dev-apisix-admin-key",
 };
+
+const openMeter = createOpenMeterClient({
+  enabled: process.env.OPENMETER_ENABLED || "true",
+  baseUrl: process.env.OPENMETER_BASE_URL || "http://openmeter:8888",
+  apiToken: process.env.OPENMETER_API_TOKEN || "",
+  failClosed: process.env.OPENMETER_FAIL_CLOSED || "true",
+  meterSlug: process.env.OPENMETER_METER_SLUG || "tokens_total",
+  requestMeterSlug: process.env.OPENMETER_REQUEST_METER_SLUG || "requests_total",
+  promptMeterSlug: process.env.OPENMETER_PROMPT_METER_SLUG || "prompt_tokens_total",
+  completionMeterSlug: process.env.OPENMETER_COMPLETION_METER_SLUG || "completion_tokens_total",
+  costMeterSlug: process.env.OPENMETER_COST_METER_SLUG || "cost_total",
+  eventType: process.env.OPENMETER_EVENT_TYPE || "prompt",
+  eventSource: process.env.OPENMETER_EVENT_SOURCE || "u-ai",
+  timeoutMs: process.env.OPENMETER_TIMEOUT_MS || 2500,
+});
 
 const ragflow = {
   internalApiBaseUrl: trimTrailingSlash(process.env.RAGFLOW_INTERNAL_API_BASE_URL || "http://ragflow:9380"),
@@ -426,7 +443,15 @@ function corsPlugin() {
   return {
     allow_origins: "*",
     allow_methods: "GET,POST,PATCH,DELETE,OPTIONS",
-    allow_headers: "Authorization,Content-Type,X-U-AI-Admin-Key",
+    allow_headers: "Authorization,Content-Type,X-Request-Id,X-U-AI-Admin-Key",
+  };
+}
+
+function requestIdPlugin() {
+  return {
+    header_name: "X-Request-Id",
+    include_in_response: true,
+    algorithm: "uuid",
   };
 }
 
@@ -456,6 +481,7 @@ function gatewayLoggerPlugin() {
 function openAiProxyPlugins({rewriteTo} = {}) {
   const plugins = {
     cors: corsPlugin(),
+    "request-id": requestIdPlugin(),
     "forward-auth": quotaAuthPlugin(),
     "key-auth": {
       header: "Authorization",
@@ -543,6 +569,7 @@ async function ensureGatewayRoutes() {
       priority: 10,
       plugins: {
         cors: corsPlugin(),
+        "request-id": requestIdPlugin(),
       },
       upstream: {
         type: "roundrobin",
@@ -822,6 +849,8 @@ function requestEventFromUsage(usage) {
     source: usage.source || "ui-chat",
     status: usage.status || "success",
     httpStatus: usage.httpStatus || 200,
+    gatewayRequestId: usage.gatewayRequestId || "",
+    upstreamResponseId: usage.upstreamResponseId || usage.responseId || "",
     errorType: usage.errorType || "",
     errorMessage: usage.errorMessage || "",
     failureStage: usage.failureStage || "",
@@ -863,6 +892,12 @@ function gatewayResponseBody(payload) {
 
 function gatewayResponseJson(payload) {
   return parseJsonMaybe(gatewayResponseBody(payload));
+}
+
+function headerValue(headers = {}, name) {
+  const lowerName = String(name || "").toLowerCase();
+  const match = Object.entries(headers || {}).find(([key]) => String(key).toLowerCase() === lowerName);
+  return match ? String(match[1] || "") : "";
 }
 
 function usageFromGatewayPayload(payload) {
@@ -916,11 +951,20 @@ function normalizeGatewayEvent(payload, state) {
   if (!token) return null;
 
   const request = payload?.request || {};
+  const requestHeaders = request.headers || payload?.request_headers || {};
+  const responseHeaders = payload?.response?.headers || payload?.response_headers || {};
   const status = responseStatus && responseStatus < 400 ? "success" : "failed";
   const latencyMs = Number(payload?.latency || payload?.request_time || payload?.var?.request_time || 0);
   const usage = usageFromGatewayPayload(payload);
   const responseJson = gatewayResponseJson(payload);
   const responseErrorMessage = responseJson?.msg || responseJson?.error?.message || "";
+  const upstreamResponseId = responseJson?.id || responseJson?.data?.id || "";
+  const gatewayRequestId = headerValue(requestHeaders, "x-request-id")
+    || headerValue(responseHeaders, "x-request-id")
+    || payload?.request_id
+    || payload?.var?.request_id
+    || "";
+  const provider = isRagflowChatConfigured() ? "RAGFlow" : "Dummy Model";
 
   return {
     id: randomId("gw"),
@@ -931,6 +975,8 @@ function normalizeGatewayEvent(payload, state) {
     source: "apisix-gateway",
     status,
     httpStatus: responseStatus || (status === "success" ? 200 : 500),
+    gatewayRequestId,
+    upstreamResponseId,
     errorType: status === "success" ? "" : `http_${responseStatus || "unknown"}`,
     errorMessage: status === "success" ? "" : responseErrorMessage || `Gateway request failed with HTTP ${responseStatus || "unknown"}`,
     failureStage: status === "success" ? "" : "gateway",
@@ -940,11 +986,11 @@ function normalizeGatewayEvent(payload, state) {
     totalTokens: usage.totalTokens,
     price: 0,
     model: ragflow.model,
-    modelProvider: "RAGFlow",
+    modelProvider: provider,
     latencyMs: Math.round(latencyMs > 1000 ? latencyMs : latencyMs * 1000),
     chatName: "",
     chatTitle: "",
-    historyKey: ragflow.chatId,
+    historyKey: isRagflowChatConfigured() ? ragflow.chatId : "local-dummy",
     endpoint: request.uri || payload?.uri || payload?.var?.uri || "",
     method: request.method || payload?.method || payload?.var?.request_method || "",
   };
@@ -972,6 +1018,8 @@ function addOrMergeUsageEvent(state, usageEvent) {
     completionTokens: usageEvent.completionTokens,
     totalTokens: usageEvent.totalTokens,
     price: usageEvent.price,
+    gatewayRequestId: usageEvent.gatewayRequestId,
+    upstreamResponseId: usageEvent.upstreamResponseId,
     chatName: usageEvent.chatName,
     chatTitle: usageEvent.chatTitle,
     model: usageEvent.model,
@@ -1138,6 +1186,40 @@ function limitStatus(token, events, pendingTokens = 0) {
   };
 }
 
+async function effectiveLimitStatus(token, events, pendingTokens = 0) {
+  if (!openMeter.enabled) {
+    return limitStatus(token, events, pendingTokens);
+  }
+
+  try {
+    const status = await openMeter.getLimitStatus(token, pendingTokens);
+    return status || limitStatus(token, events, pendingTokens);
+  } catch (error) {
+    if (openMeter.config.failClosed) {
+      return {
+        allowed: false,
+        reasons: [`OpenMeter quota check failed: ${error.message}`],
+        checks: [],
+        limits: token?.limits || {},
+        metering: {
+          provider: "openmeter",
+          status: "error",
+          error: error.message,
+        },
+      };
+    }
+
+    return {
+      ...limitStatus(token, events, pendingTokens),
+      metering: {
+        provider: "openmeter",
+        status: "fallback",
+        warning: error.message,
+      },
+    };
+  }
+}
+
 function tokenRequestLogs({events, tokens, periodDays, tokenId, limit}) {
   const filtered = eventsInRange(events, periodDays)
     .filter((event) => tokenId === "all" || event.tokenId === tokenId)
@@ -1203,53 +1285,70 @@ function chatMessagesFromState(messages) {
     }));
 }
 
-function upstreamChatTarget() {
-  if (isRagflowChatConfigured()) {
-    return {
-      url: `${ragflow.internalApiBaseUrl}/api/v1/openai/${encodeURIComponent(ragflow.chatId)}/chat/completions`,
-      authorization: `Bearer ${ragflow.apiKey}`,
-      provider: "RAGFlow",
-    };
-  }
+async function mergeLatestRequestEvents(state) {
+  const latest = await readState().catch(() => null);
+  if (!latest) return;
 
-  return {
-    url: `${dummyModel.internalApiBaseUrl}/v1/chat/completions`,
-    authorization: `Bearer ${dummyModel.apiKey}`,
-    provider: "Dummy Model",
-  };
+  state.sessions = mergeRecordsByKey(latest.sessions, state.sessions, (session) => session.id);
+  state.chats = mergeRecordsByKey(latest.chats, state.chats, (chat) => chat.name);
+  state.messages = mergeRecordsByKey(latest.messages, state.messages, (message) => message.name);
+  state.requestEvents = mergeRequestEvents(latest.requestEvents, state.requestEvents);
+
+  const latestTokens = new Map((latest.tokens || []).map((token) => [token.id, token]));
+  for (const token of state.tokens || []) {
+    const latestToken = latestTokens.get(token.id);
+    if (latestToken?.lastUsedAt && String(latestToken.lastUsedAt).localeCompare(String(token.lastUsedAt || "")) > 0) {
+      token.lastUsedAt = latestToken.lastUsedAt;
+    }
+  }
 }
 
-function recordRequestEvent(state, token, event) {
-  if (!token?.id) return;
+function mergeRecordsByKey(base = [], overlay = [], keyFn) {
+  const records = new Map();
+  for (const item of base || []) {
+    const key = keyFn(item);
+    if (key) records.set(key, item);
+  }
+  for (const item of overlay || []) {
+    const key = keyFn(item);
+    if (key) records.set(key, item);
+  }
+  return [...records.values()];
+}
 
-  state.requestEvents.push({
-    id: event.id || randomId("req"),
-    tokenId: token.id,
-    tokenName: token.name,
-    userId: token.userId || "",
-    createdAt: event.createdAt || now(),
-    source: event.source || "ui-chat",
-    status: event.status || "success",
-    httpStatus: event.httpStatus || 200,
-    errorType: event.errorType || "",
-    errorMessage: event.errorMessage || "",
-    failureStage: event.failureStage || "",
-    promptTokens: Number(event.promptTokens || 0),
-    responseTokens: Number(event.responseTokens || event.completionTokens || 0),
-    completionTokens: Number(event.completionTokens || event.responseTokens || 0),
-    totalTokens: Number(event.totalTokens || 0),
-    price: Number(event.price || 0),
-    model: event.model || ragflow.model,
-    modelProvider: event.modelProvider || "",
-    latencyMs: Number(event.latencyMs || 0),
-    chatName: event.chatName || "",
-    chatTitle: event.chatTitle || "",
-    historyKey: event.historyKey || "",
-    endpoint: event.endpoint || "/ui/chats/:chatName/messages",
-    method: event.method || "POST",
+function requestEventKey(event) {
+  return event.id || [
+    event.tokenId,
+    event.createdAt,
+    event.endpoint,
+    event.status,
+    event.totalTokens,
+  ].join(":");
+}
+
+function mergeRequestEvents(...eventLists) {
+  return mergeRecordsByKey(eventLists.flat(), [], requestEventKey)
+    .sort((left, right) => String(left.createdAt || "").localeCompare(String(right.createdAt || "")))
+    .slice(-5000);
+}
+
+async function writeGatewayEventState(eventState) {
+  const latest = await readState().catch(() => null);
+  if (!latest) {
+    await writeState(eventState);
+    return;
+  }
+
+  const tokenUpdates = new Map((eventState.tokens || []).map((token) => [token.id, token]));
+  latest.tokens = (latest.tokens || []).map((token) => {
+    const update = tokenUpdates.get(token.id);
+    if (!update?.lastUsedAt || String(update.lastUsedAt).localeCompare(String(token.lastUsedAt || "")) <= 0) {
+      return token;
+    }
+    return {...token, lastUsedAt: update.lastUsedAt};
   });
-  state.requestEvents = state.requestEvents.slice(-5000);
-  token.lastUsedAt = event.createdAt || now();
+  latest.requestEvents = mergeRequestEvents(latest.requestEvents, eventState.requestEvents);
+  await writeState(latest);
 }
 
 function sessionOwnsChat(session, chat) {
@@ -1359,28 +1458,6 @@ async function handleUiSendMessage(request, response, context, chatName) {
     return;
   }
 
-  const status = limitStatus(token, state.requestEvents, pendingTokens);
-  if (!status.allowed) {
-    const message = status.reasons[0] || "Token limit exceeded";
-    recordRequestEvent(state, token, {
-      status: "failed",
-      httpStatus: 429,
-      errorType: "rate_limit_exceeded",
-      errorMessage: message,
-      failureStage: "quota",
-      promptTokens: pendingTokens,
-      totalTokens: pendingTokens,
-      latencyMs: Date.now() - startedAt,
-      chatName: chat.name,
-      chatTitle: chat.displayName,
-      model: body.model || chat.modelProvider || ragflow.model,
-      modelProvider: chat.modelProvider || ragflow.model,
-    });
-    await writeState(state);
-    sendError(response, 429, message, "rate_limit_exceeded");
-    return;
-  }
-
   const model = body.model || chat.modelProvider || ragflow.model;
   const fileName = (body.attachments || [])
     .map((item) => item.filename || item.objectKey || "")
@@ -1411,12 +1488,13 @@ async function handleUiSendMessage(request, response, context, chatName) {
   state.messages.push(userMessage);
 
   const history = state.messages.filter((message) => message.chat === chat.name && !message.isDeleted);
-  const target = upstreamChatTarget();
-  const upstream = await fetch(target.url, {
+  const requestId = randomId("chat_req");
+  const upstream = await fetch(`${gateway.internalApiBaseUrl}/chat/completions`, {
     method: "POST",
     headers: {
-      Authorization: target.authorization,
+      Authorization: `Bearer ${token.value}`,
       "Content-Type": "application/json",
+      "X-Request-Id": requestId,
     },
     body: JSON.stringify({
       model,
@@ -1433,22 +1511,9 @@ async function handleUiSendMessage(request, response, context, chatName) {
   }
 
   if (!upstream.ok) {
-    recordRequestEvent(state, token, {
-      status: "failed",
-      httpStatus: upstream.status,
-      errorType: payload?.error?.type || "upstream_error",
-      errorMessage: payload?.error?.message || text.slice(0, 240),
-      failureStage: target.provider,
-      promptTokens: pendingTokens,
-      totalTokens: pendingTokens,
-      latencyMs: Date.now() - startedAt,
-      chatName: chat.name,
-      chatTitle: chat.displayName,
-      model,
-      modelProvider: target.provider,
-    });
     chat.messageCount = state.messages.filter((message) => message.chat === chat.name && !message.isDeleted).length;
     chat.updatedTime = now();
+    await mergeLatestRequestEvents(state);
     await writeState(state);
     sendError(response, upstream.status, payload?.error?.message || text.slice(0, 240) || "Model request failed", payload?.error?.type || "upstream_error");
     return;
@@ -1490,19 +1555,7 @@ async function handleUiSendMessage(request, response, context, chatName) {
     chat.needTitle = false;
   }
 
-  recordRequestEvent(state, token, {
-    status: "success",
-    httpStatus: 200,
-    promptTokens: usage.promptTokens,
-    responseTokens: usage.completionTokens,
-    completionTokens: usage.completionTokens,
-    totalTokens: usage.totalTokens,
-    latencyMs: Date.now() - startedAt,
-    chatName: chat.name,
-    chatTitle: chat.displayName,
-    model,
-    modelProvider: target.provider,
-  });
+  await mergeLatestRequestEvents(state);
   await writeState(state);
   sendOk(response, chat);
 }
@@ -1517,7 +1570,7 @@ async function handleGatewayAuthorize(request, response) {
     return;
   }
 
-  const status = limitStatus(token, state.requestEvents, 1);
+  const status = await effectiveLimitStatus(token, state.requestEvents, 1);
   if (!status.allowed) {
     const message = status.reasons[0] || "Token limit exceeded";
     sendError(response, 429, message, "rate_limit_error");
@@ -1629,18 +1682,26 @@ async function handleTokenAction(request, response, context) {
     state.tokens = state.tokens.filter((item) => item.id !== token.id);
     state.requestEvents = state.requestEvents.filter((event) => event.tokenId !== token.id);
   } else if (action === "record-usage") {
-    const event = requestEventFromUsage(body.entry || {});
-    if (event.tokenId) {
-      addOrMergeUsageEvent(state, event);
-      token = state.tokens.find((item) => item.id === event.tokenId);
-      if (token) token.lastUsedAt = event.createdAt;
+    if (openMeter.enabled) {
+      await mergeLatestRequestEvents(state);
+    } else {
+      const event = requestEventFromUsage(body.entry || {});
+      if (event.tokenId) {
+        addOrMergeUsageEvent(state, event);
+        token = state.tokens.find((item) => item.id === event.tokenId);
+        if (token) token.lastUsedAt = event.createdAt;
+      }
     }
   } else if (action === "record-request") {
-    const event = requestEventFromUsage({...(body.event || {}), source: body.event?.source || "ui-chat"});
-    if (event.tokenId) {
-      state.requestEvents.push(event);
-      token = state.tokens.find((item) => item.id === event.tokenId);
-      if (token) token.lastUsedAt = event.createdAt;
+    if (openMeter.enabled) {
+      await mergeLatestRequestEvents(state);
+    } else {
+      const event = requestEventFromUsage({...(body.event || {}), source: body.event?.source || "ui-chat"});
+      if (event.tokenId) {
+        state.requestEvents.push(event);
+        token = state.tokens.find((item) => item.id === event.tokenId);
+        if (token) token.lastUsedAt = event.createdAt;
+      }
     }
   } else {
     sendError(response, 400, `Unknown token action: ${action}`);
@@ -1794,7 +1855,7 @@ async function route(request, response) {
           sendError(response, 404, "Token not found");
           return;
         }
-        const status = limitStatus(token, context.state.requestEvents, Number(body.pendingTokens || 0));
+        const status = await effectiveLimitStatus(token, context.state.requestEvents, Number(body.pendingTokens || 0));
         sendOk(response, {
           ...status,
           state: {
@@ -1811,6 +1872,17 @@ async function route(request, response) {
         const tokens = tokenForUser(context.state, context.session);
         const tokenIds = new Set(tokens.map((token) => token.id));
         const events = eventsInRange(context.state.requestEvents, periodDays).filter((event) => tokenIds.has(event.tokenId));
+        if (openMeter.enabled) {
+          try {
+            sendOk(response, await openMeter.getTokenMetrics({tokens, periodDays, selectedTokenId: tokenId}));
+            return;
+          } catch (error) {
+            if (openMeter.config.failClosed) {
+              sendError(response, 502, `OpenMeter metrics query failed: ${error.message}`, "openmeter_error");
+              return;
+            }
+          }
+        }
         sendOk(response, metricsFromEvents({events, tokens, periodDays, selectedTokenId: tokenId}));
         return;
       }
@@ -1879,13 +1951,18 @@ async function route(request, response) {
         if (!event) continue;
         state.requestEvents.push(event);
         const token = state.tokens.find((item) => item.id === event.tokenId);
-        if (token) token.lastUsedAt = event.createdAt;
+        if (token) {
+          token.lastUsedAt = event.createdAt;
+          await openMeter.recordRequest(token, event).catch((error) => {
+            console.warn(`OpenMeter event record failed: ${error.message}`);
+          });
+        }
         count += 1;
       }
 
       if (count > 0) {
         state.requestEvents = state.requestEvents.slice(-5000);
-        await writeState(state);
+        await writeGatewayEventState(state);
       }
       sendOk(response, {accepted: count});
       return;

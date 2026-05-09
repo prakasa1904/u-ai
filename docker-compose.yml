@@ -223,6 +223,155 @@ services:
       dummy-model:
         condition: service_healthy
 
+  openmeter-kafka:
+    image: confluentinc/cp-kafka:8.0.3
+    container_name: u-ai-openmeter-kafka
+    restart: unless-stopped
+    environment:
+      CLUSTER_ID: b4cf8e7d-a8ee-43e9-8504-4f36a7db3b20
+      KAFKA_BROKER_ID: 0
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "0@openmeter-kafka:9093"
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://openmeter-kafka:9092
+      KAFKA_LISTENERS: INTERNAL://openmeter-kafka:9092,CONTROLLER://openmeter-kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_MESSAGE_TIMESTAMP_AFTER_MAX_MS: 9223372036854775807
+    volumes:
+      - openmeter_kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "unset JMX_PORT KAFKA_JMX_OPTS; kafka-topics --bootstrap-server openmeter-kafka:9092 --list",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  openmeter-clickhouse:
+    image: clickhouse/clickhouse-server:25.12.3-alpine
+    container_name: u-ai-openmeter-clickhouse
+    restart: unless-stopped
+    environment:
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_PASSWORD: default
+      CLICKHOUSE_DB: openmeter
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    volumes:
+      - openmeter_clickhouse_data:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "http://openmeter-clickhouse:8123/ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  openmeter-redis:
+    image: redis:7.4.7
+    container_name: u-ai-openmeter-redis
+    restart: unless-stopped
+    command:
+      [
+        "redis-server",
+        "--maxmemory",
+        "50mb",
+        "--maxmemory-policy",
+        "noeviction",
+        "--maxmemory-samples",
+        "10",
+      ]
+    volumes:
+      - openmeter_redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  openmeter-postgres:
+    image: postgres:14.20-alpine3.23
+    container_name: u-ai-openmeter-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_HOST_AUTH_METHOD: md5
+    command: ["postgres", "-c", "wal_level=logical"]
+    volumes:
+      - openmeter_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-d", "postgres", "-U", "postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  openmeter:
+    image: ghcr.io/openmeterio/openmeter:latest
+    container_name: u-ai-openmeter
+    restart: unless-stopped
+    command: openmeter --address 0.0.0.0:8888 --config /etc/openmeter/config.yaml
+    depends_on:
+      openmeter-kafka:
+        condition: service_healthy
+      openmeter-clickhouse:
+        condition: service_healthy
+      openmeter-postgres:
+        condition: service_healthy
+    volumes:
+      - ./conf/openmeter:/etc/openmeter:ro
+    ports:
+      - "48890:8888"
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "http://openmeter:8888/api/v1/debug/metrics"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  openmeter-sink-worker:
+    image: ghcr.io/openmeterio/openmeter:latest
+    container_name: u-ai-openmeter-sink-worker
+    restart: unless-stopped
+    command: openmeter-sink-worker --config /etc/openmeter/config.yaml
+    depends_on:
+      openmeter:
+        condition: service_healthy
+      openmeter-kafka:
+        condition: service_healthy
+      openmeter-clickhouse:
+        condition: service_healthy
+      openmeter-redis:
+        condition: service_healthy
+    volumes:
+      - ./conf/openmeter:/etc/openmeter:ro
+
+  openmeter-balance-worker:
+    image: ghcr.io/openmeterio/openmeter:latest
+    container_name: u-ai-openmeter-balance-worker
+    restart: unless-stopped
+    command: openmeter-balance-worker --config /etc/openmeter/config.yaml
+    depends_on:
+      openmeter:
+        condition: service_healthy
+      openmeter-kafka:
+        condition: service_healthy
+      openmeter-clickhouse:
+        condition: service_healthy
+      openmeter-redis:
+        condition: service_healthy
+    volumes:
+      - ./conf/openmeter:/etc/openmeter:ro
+
   u-ai-token-api:
     build:
       context: ./services/u-ai-token-api
@@ -234,7 +383,13 @@ services:
       U_AI_AUTO_PROVISION_DEFAULT_TOKEN: ${U_AI_AUTO_PROVISION_DEFAULT_TOKEN:-true}
       U_AI_MODEL: ${U_AI_MODEL:-u-ai-ragflow}
       U_AI_GATEWAY_API_BASE_URL: ${U_AI_GATEWAY_API_BASE_URL:-http://localhost:7080/api/v1}
+      U_AI_GATEWAY_INTERNAL_API_BASE_URL: ${U_AI_GATEWAY_INTERNAL_API_BASE_URL:-http://apisix:9080/api/v1}
       U_AI_RAGFLOW_GATEWAY_API_BASE_URL: ${U_AI_RAGFLOW_GATEWAY_API_BASE_URL:-http://localhost:7080/ragflow/api/v1}
+      OPENMETER_ENABLED: ${OPENMETER_ENABLED:-true}
+      OPENMETER_BASE_URL: ${OPENMETER_BASE_URL:-http://openmeter:8888}
+      OPENMETER_FAIL_CLOSED: ${OPENMETER_FAIL_CLOSED:-true}
+      OPENMETER_EVENT_SOURCE: ${OPENMETER_EVENT_SOURCE:-u-ai}
+      OPENMETER_TIMEOUT_MS: ${OPENMETER_TIMEOUT_MS:-2500}
       APISIX_ADMIN_BASE_URL: http://apisix:9180/apisix/admin
       APISIX_ADMIN_KEY: ${APISIX_ADMIN_KEY:-dev-apisix-admin-key}
       RAGFLOW_INTERNAL_API_BASE_URL: http://ragflow:9380
@@ -262,6 +417,8 @@ services:
         condition: service_started
       ragflow:
         condition: service_started
+      openmeter:
+        condition: service_healthy
 
 volumes:
   apisix_etcd_data:
@@ -271,3 +428,7 @@ volumes:
   ragflow_minio_data:
   ragflow_redis_data:
   ragflow_logs:
+  openmeter_kafka_data:
+  openmeter_clickhouse_data:
+  openmeter_redis_data:
+  openmeter_postgres_data:
